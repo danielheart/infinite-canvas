@@ -1,0 +1,8 @@
+{
+  "description": "一个节点式无限画布创作空间，用户可在画布上以节点形式进行文生视频和图生视频创作，自由拖拽、连线、缩放和平移。",
+  "entry": "client/dist/index.html",
+  "name": "无限画布",
+  "platformVersion": 33,
+  "runtime": "typescript",
+  "slug": "wu-xian-hua-bu"
+}
