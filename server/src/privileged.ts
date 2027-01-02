@@ -1,13 +1,12 @@
 // 参考图落盘 + 生成文件导出读字节（特权进程有文件系统访问权）。
 //
 // 落盘：图生图/图生视频要把上游图片交给 Muse 生成任务作文件引用，客户端把
-// 图片 base64 送入 action，这里写到 ~/workspace/wu-xian-hua-bu-gen-inputs/
+// 图片 base64 送入 action，这里单写到 ~/workspace/wu-xian-hua-bu-gen-inputs/
 // <jobId>/（可写目录；Space 目录在运行时是只读的，写 ts-spaces 下报 EROFS，
-// 这是带参考图派发卡 generating 的根源）。同时双写一份到系统临时目录
-// tmpdir/wu-xian-hua-bu-gen-inputs/<jobId>/ 作备用：主目录写失败时退临时
-// 目录，特权进程与生成任务文件系统命名空间不互通时任务也能找到一份。任务
-// 消息里主/备两个路径都给，哪个存在用哪个。任一处写成功即视为落盘成功，
-// 两处都失败才抛错，由 generate 的统一 try/catch 把 job 与节点标 failed。
+// 这是带参考图派发卡 generating 的根源，EROFS 已修）。只有主目录写失败时
+// 才退系统临时目录 tmpdir/wu-xian-hua-bu-gen-inputs/<jobId>/；任务消息只给
+// 一个确定路径，agent 不用再试探哪个存在。两处都失败才抛错，由 generate
+// 的统一 try/catch 把 job 与节点标 failed。
 //
 // 导出：ctx.blobs 只有 put/getUrl/head/list，没有读字节的接口，getUrl 给的
 // 是相对路径、服务端 fetch 不了。exportNodeMedia 因此把 blob 的 etag/大小
@@ -39,7 +38,6 @@ export const contracts = definePrivilegedContracts({
     }),
     response: z.object({
       paths: z.array(z.string()),
-      fallbackPaths: z.array(z.string()),
     }),
     timeoutMs: 60_000,
   },
@@ -83,11 +81,6 @@ async function writeTo(
   return paths;
 }
 
-function reasonOf(result: PromiseSettledResult<string[]>): string {
-  if (result.status === "fulfilled") return "";
-  return result.reason instanceof Error ? result.reason.message : String(result.reason);
-}
-
 async function readIfSize(path: string, sizeBytes: number): Promise<Buffer | null> {
   try {
     const info = await stat(path);
@@ -101,22 +94,20 @@ async function readIfSize(path: string, sizeBytes: number): Promise<Buffer | nul
 
 export const handlers = definePrivilegedHandlers(contracts, {
   async writeGenInputs(args) {
-    const [primaryResult, fallbackResult] = await Promise.allSettled([
-      writeTo(PRIMARY_ROOT, args.jobId, args.files),
-      writeTo(FALLBACK_ROOT, args.jobId, args.files),
-    ]);
-    const paths = primaryResult.status === "fulfilled" ? primaryResult.value : [];
-    const fallbackPaths = fallbackResult.status === "fulfilled" ? fallbackResult.value : [];
-    if (paths.length === 0 && fallbackPaths.length === 0) {
-      throw new Error(
-        `参考图落盘失败（主目录 ${PRIMARY_ROOT} 与临时目录 ${FALLBACK_ROOT} 都写不了）：` +
-          `${reasonOf(primaryResult)}；${reasonOf(fallbackResult)}`,
-      );
+    // 单写主目录；失败才退临时目录，返回的永远是一组确定路径。
+    try {
+      return { paths: await writeTo(PRIMARY_ROOT, args.jobId, args.files) };
+    } catch (primaryError) {
+      try {
+        return { paths: await writeTo(FALLBACK_ROOT, args.jobId, args.files) };
+      } catch (fallbackError) {
+        const reason = (e: unknown) => (e instanceof Error ? e.message : String(e));
+        throw new Error(
+          `参考图落盘失败（主目录 ${PRIMARY_ROOT} 与临时目录 ${FALLBACK_ROOT} 都写不了）：` +
+            `${reason(primaryError)}；${reason(fallbackError)}`,
+        );
+      }
     }
-    // 主目录写失败但临时目录成功时，把临时路径提升为主路径，保证调用方总有可用路径
-    return paths.length
-      ? { paths, fallbackPaths }
-      : { paths: fallbackPaths, fallbackPaths: [] };
   },
   async removeGenInputs(args) {
     await Promise.allSettled([
