@@ -2,7 +2,7 @@
 // 图生图 / 文生视频 / 图生视频走 ctx.agent.spawnTask，由 Muse 的媒体生成能力
 // 完成生成后回调 completeGeneration 把结果回填到节点。不接第三方生成 API。
 import { defineAction, z, type ActionsModule, type Ctx } from "@hatch/space-sdk";
-import { asc, desc, eq, inArray } from "drizzle-orm";
+import { and, asc, desc, eq, inArray } from "drizzle-orm";
 import { contracts } from "@space/privileged";
 import * as schema from "./schema";
 
@@ -38,6 +38,49 @@ const boardOut = z.object({
   updatedAt: z.string(),
 });
 
+const jobStageSchema = z.enum([
+  "dispatched",
+  "generating",
+  "generated",
+  "backfilled",
+  "failed",
+]);
+export type JobStage = z.infer<typeof jobStageSchema>;
+
+const jobOut = z.object({
+  id: z.string(),
+  nodeId: z.string(),
+  kind: z.enum(["image", "video"]),
+  status: z.enum(["pending", "done", "failed"]),
+  stage: jobStageSchema,
+  dispatchedAt: z.string().nullable(),
+  startedAt: z.string().nullable(),
+  generatedAt: z.string().nullable(),
+  backfilledAt: z.string().nullable(),
+  stuckSuspectedAt: z.string().nullable(),
+  resultPath: z.string().nullable(),
+  error: z.string().nullable(),
+  createdAt: z.string(),
+});
+type JobRow = typeof schema.jobs.$inferSelect;
+function jobToOut(j: JobRow): z.infer<typeof jobOut> {
+  return {
+    id: j.id,
+    nodeId: j.nodeId,
+    kind: j.kind,
+    status: j.status,
+    stage: j.stage,
+    dispatchedAt: j.dispatchedAt?.toISOString() ?? null,
+    startedAt: j.startedAt?.toISOString() ?? null,
+    generatedAt: j.generatedAt?.toISOString() ?? null,
+    backfilledAt: j.backfilledAt?.toISOString() ?? null,
+    stuckSuspectedAt: j.stuckSuspectedAt?.toISOString() ?? null,
+    resultPath: j.resultPath,
+    error: j.error,
+    createdAt: j.createdAt.toISOString(),
+  };
+}
+
 const nodeOut = z.object({
   id: z.string(),
   type: z.enum(["text", "image", "video"]),
@@ -51,6 +94,8 @@ const nodeOut = z.object({
   mediaContentType: z.string().nullable(),
   status: z.enum(["idle", "generating", "done", "failed"]),
   error: z.string().nullable(),
+  // 该节点最近一次生成任务的阶段与时间；无任务时为 null
+  job: jobOut.nullable(),
   updatedAt: z.string(),
 });
 
@@ -216,9 +261,7 @@ export const Actions = {
           createdAt: z.string(),
         }),
       ),
-      activeJobs: z.array(
-        z.object({ id: z.string(), nodeId: z.string(), kind: z.enum(["image", "video"]), createdAt: z.string() }),
-      ),
+      activeJobs: z.array(jobOut),
     }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
@@ -244,7 +287,11 @@ export const Actions = {
         .from(schema.jobs)
         .where(eq(schema.jobs.boardId, args.boardId))
         .orderBy(desc(schema.jobs.createdAt))
-        .limit(40);
+        .limit(80);
+      const latestJobByNode = new Map<string, JobRow>();
+      for (const j of jobRows) {
+        if (!latestJobByNode.has(j.nodeId)) latestJobByNode.set(j.nodeId, j);
+      }
 
       const nodes = await Promise.all(
         nodeRows.map(async (r) => ({
@@ -260,6 +307,10 @@ export const Actions = {
           mediaContentType: r.mediaContentType,
           status: r.status,
           error: r.error,
+          job: (() => {
+            const j = latestJobByNode.get(r.id);
+            return j ? jobToOut(j) : null;
+          })(),
           updatedAt: r.updatedAt.toISOString(),
         })),
       );
@@ -283,9 +334,7 @@ export const Actions = {
         nodes,
         edges: edgeRows.map((r) => ({ id: r.id, fromNode: r.fromNode, toNode: r.toNode, sort: r.sort })),
         generations,
-        activeJobs: jobRows
-          .filter((j) => j.status === "pending")
-          .map((j) => ({ id: j.id, nodeId: j.nodeId, kind: j.kind, createdAt: j.createdAt.toISOString() })),
+        activeJobs: jobRows.filter((j) => j.status === "pending").map(jobToOut),
       };
     },
   }),
@@ -521,12 +570,15 @@ export const Actions = {
           nodeId: args.nodeId,
           kind,
           status: "pending",
+          stage: "dispatched",
+          progressAt: now,
           createdAt: now,
           updatedAt: now,
         });
 
+        // 参考图单写一个确定路径（主目录失败才退临时目录，见 privileged），
+        // 任务消息只给这一个路径，agent 不用试探。
         let refPaths: string[] = [];
-        let refFallbackPaths: string[] = [];
         if (refs.length) {
           const written = await ctx.executePrivileged(contracts.writeGenInputs, {
             jobId,
@@ -540,16 +592,12 @@ export const Actions = {
             })),
           });
           refPaths = written.paths;
-          refFallbackPaths = written.fallbackPaths;
         }
 
         const roleLabel = (role: string) =>
           role === "first" ? "首帧图" : role === "last" ? "尾帧图" : "参考图";
         const refLines = refs
-          .map((r, i) => {
-            const fallback = refFallbackPaths[i];
-            return `- ${roleLabel(r.role)}：${refPaths[i] ?? ""}${fallback ? `（备用路径：${fallback}，首选不存在时用备用）` : ""}`;
-          })
+          .map((r, i) => `- ${roleLabel(r.role)}：${refPaths[i] ?? ""}`)
           .join("\n");
         const modeLabel =
           kind === "image"
@@ -560,23 +608,18 @@ export const Actions = {
                 ? "图生视频（首尾帧）"
                 : "图生视频（全能参考）";
         const taskMessage = [
-          `你是「无限画布」Space 的生成任务执行者。用 Muse 自身的媒体生成能力完成下面这次${modeLabel}，不要接第三方生成服务，不要给用户发消息，不要做其他事。`,
-          ``,
-          `任务ID（jobId）：${jobId}`,
-          `画布 slug：wu-xian-hua-bu，画布ID（boardId）：${node.boardId}，节点ID（nodeId）：${args.nodeId}`,
-          `生成类型：${modeLabel}`,
+          `你是「无限画布」生成任务执行者。只做这一件事：用 Muse 自身媒体生成能力完成${modeLabel}并回填。不要读无关文件，不要给用户发消息，不接第三方服务。`,
+          `jobId=${jobId} boardId=${node.boardId} nodeId=${args.nodeId} slug=wu-xian-hua-bu`,
           `提示词：${prompt || "（无文字提示词，按参考图自然延展）"}`,
           `参数：比例 ${params.ratio}${kind === "video" ? `，时长约 ${params.duration} 秒，分辨率 ${params.resolution}` : ""}`,
-          refs.length ? `参考文件（本地路径）：\n${refLines}` : `参考文件：无`,
-          ``,
-          `执行要求：`,
+          refs.length ? `参考文件：\n${refLines}` : `参考文件：无`,
+          `步骤（按顺序，不要重试生成）：`,
+          `1. 先调 action=reportJobStage，args={"jobId":"${jobId}","stage":"generating"} 标记开始（一次调用，不要等回复内容），随即生成。`,
           kind === "video"
-            ? `1. 调用 Muse 的生视频能力（media.generate_video）生成视频：把提示词、比例、时长写进 task；有参考图时把参考文件路径放进 files（首帧图必须作为第一帧参考，尾帧图说明为结尾画面，全能参考说明为人物/场景参考）。`
-            : `1. 调用 Muse 的生图能力（media.image_gen）生成图片：参考图放进 images，提示词写清要改什么、保留什么，比例 ${params.ratio}。`,
-          `2. 等生成真正完成并拿到结果文件路径。若文件大于 8MB，先用 ffmpeg 压缩到 8MB 以内（保持比例与时长）再回填。`,
-          `3. 生成成功后，调用 artifact action 回填结果：slug=wu-xian-hua-bu，action=completeGeneration，args={"jobId":"${jobId}","mediaBase64":{"$file":"<结果文件绝对路径>"},"contentType":"${kind === "video" ? "video/mp4" : "image/jpeg"}"}（contentType 按实际文件改）。`,
-          `4. 若生成失败（额度不足、被拦截、超时等），调用 action=failGeneration，args={"jobId":"${jobId}","error":"<具体失败原因>"}，不要重试超过一次，不要用占位图或旧文件冒充结果。`,
-          `5. 回填后若要把成品取回画布外（如发 Discord），调用 action=exportNodeMedia，args={"nodeId":"${args.nodeId}"}，返回 dataBase64+contentType+filename（默认上限 8MB）。`,
+            ? `2. 立刻调 media.generate_video：提示词/比例/时长写进 task，参考图路径放进 files（首帧作第一帧，尾帧说明为结尾画面，全能参考说明为人物/场景参考）。`
+            : `2. 立刻调 media.image_gen：参考图放进 images，提示词写清改什么、保留什么，比例 ${params.ratio}。`,
+          `3. 拿到结果文件后直接回填，不要压缩（仅当文件 >8MB 时才用 ffmpeg 压到 8MB 内，保持比例时长，并以压缩后文件为结果）：action=completeGeneration，args={"jobId":"${jobId}","mediaBase64":{"$file":"<结果文件绝对路径>"},"contentType":"${kind === "video" ? "video/mp4" : "image/jpeg"}","resultPath":"<同一结果文件绝对路径>"}（contentType 按实际文件改）。resultPath 会记在 job 上，之后发 Discord 直接用这个路径，不要再 exportNodeMedia 取 base64（那只是兜底）。`,
+          `4. 生成失败（额度/拦截/超时）立刻调 action=failGeneration，args={"jobId":"${jobId}","error":"<具体原因>"}，不重试、不占位、不拿旧文件冒充。`,
         ].join("\n");
 
         const sent = await ctx.agent.spawnTask(taskMessage, {
@@ -586,7 +629,7 @@ export const Actions = {
         if (!sent.ok) {
           await db
             .update(schema.jobs)
-            .set({ status: "failed", error: sent.error, updatedAt: new Date() })
+            .set({ status: "failed", stage: "failed", error: sent.error, updatedAt: new Date() })
             .where(eq(schema.jobs.id, jobId));
           await db
             .update(schema.nodes)
@@ -597,7 +640,7 @@ export const Actions = {
         }
         await db
           .update(schema.jobs)
-          .set({ taskId: sent.taskId, updatedAt: new Date() })
+          .set({ taskId: sent.taskId, dispatchedAt: new Date(), progressAt: new Date(), updatedAt: new Date() })
           .where(eq(schema.jobs.id, jobId));
         ctx.invalidateQueries();
         return { mode: "task" as const, jobId };
@@ -629,7 +672,7 @@ export const Actions = {
             if (job?.status === "pending") {
               await db
                 .update(schema.jobs)
-                .set({ status: "failed", error: message, updatedAt: new Date() })
+                .set({ status: "failed", stage: "failed", error: message, updatedAt: new Date() })
                 .where(eq(schema.jobs.id, state.jobId))
                 .catch(() => undefined);
             }
@@ -641,20 +684,114 @@ export const Actions = {
     },
   }),
 
+  reportJobStage: defineAction({
+    description:
+      "生成任务阶段回报：agent 开始生成时报 generating、生成完成待回填时可报 generated（可带 resultPath），节点据此显示卡在哪一步。",
+    request: z.object({
+      jobId: z.string(),
+      stage: z.enum(["generating", "generated"]),
+      resultPath: z.string().max(1024).optional(),
+    }),
+    response: z.object({ ok: z.boolean(), stage: jobStageSchema }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const [job] = await db.select().from(schema.jobs).where(eq(schema.jobs.id, args.jobId));
+      if (!job) throw new Error("任务不存在。");
+      if (job.status !== "pending") return { ok: true, stage: job.stage };
+      const now = new Date();
+      // 阶段只前进不后退：已 generated 的不再退回 generating
+      if (job.stage === "generated" && args.stage === "generating") {
+        return { ok: true, stage: job.stage };
+      }
+      await db
+        .update(schema.jobs)
+        .set({
+          stage: args.stage,
+          startedAt: job.startedAt ?? (args.stage === "generating" ? now : job.startedAt),
+          generatedAt: args.stage === "generated" ? (job.generatedAt ?? now) : job.generatedAt,
+          resultPath: args.resultPath ?? job.resultPath,
+          stuckSuspectedAt: null,
+          progressAt: now,
+          updatedAt: now,
+        })
+        .where(eq(schema.jobs.id, args.jobId));
+      ctx.invalidateQueries();
+      return { ok: true, stage: args.stage };
+    },
+  }),
+
+  getJobStatus: defineAction({
+    description:
+      "查生成任务阶段与结果路径：传 jobId 查该任务，只传 nodeId 查该节点最近一次任务；done 时 resultPath 可直接拿去发 Discord，不必 export。",
+    request: z.object({
+      jobId: z.string().min(1).max(64).optional(),
+      nodeId: z.string().min(1).max(64).optional(),
+    }),
+    response: z.object({ job: jobOut }),
+    async handler(ctx, args) {
+      if (!args.jobId && !args.nodeId) throw new Error("请提供 jobId 或 nodeId。");
+      const db = ctx.db<typeof schema>();
+      let job: JobRow | undefined;
+      if (args.jobId) {
+        [job] = await db.select().from(schema.jobs).where(eq(schema.jobs.id, args.jobId));
+      } else {
+        [job] = await db
+          .select()
+          .from(schema.jobs)
+          .where(eq(schema.jobs.nodeId, args.nodeId ?? ""))
+          .orderBy(desc(schema.jobs.createdAt))
+          .limit(1);
+      }
+      if (!job) throw new Error("没有找到生成任务。");
+      return { job: jobToOut(job) };
+    },
+  }),
+
   completeGeneration: defineAction({
-    description: "Muse 生成任务完成后的回填入口：把生成的图片/视频存入节点并记入历史。",
+    description:
+      "Muse 生成任务完成后的回填入口：把生成的图片/视频存入节点并记入历史，同时记录 resultPath 供直接取文件发送。",
     request: z.object({
       jobId: z.string(),
       mediaBase64: z.string().max(12_000_000),
       contentType: z.string().max(60),
+      resultPath: z.string().max(1024).optional(),
     }),
-    response: z.object({ ok: z.boolean() }),
+    response: z.object({
+      ok: z.boolean(),
+      jobId: z.string(),
+      nodeId: z.string(),
+      boardId: z.string(),
+      stage: jobStageSchema,
+      resultPath: z.string().nullable(),
+      generatedAt: z.string().nullable(),
+      backfilledAt: z.string().nullable(),
+    }),
     privileged: [contracts.removeGenInputs],
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       const [job] = await db.select().from(schema.jobs).where(eq(schema.jobs.id, args.jobId));
       if (!job) throw new Error("任务不存在。");
-      if (job.status === "done") return { ok: true };
+      if (job.status === "done") {
+        // 幂等：重复回填不覆盖媒体，只补记此前缺失的 resultPath
+        if (args.resultPath && !job.resultPath) {
+          await db
+            .update(schema.jobs)
+            .set({ resultPath: args.resultPath, updatedAt: new Date() })
+            .where(eq(schema.jobs.id, args.jobId));
+          job.resultPath = args.resultPath;
+          ctx.invalidateQueries();
+        }
+        return {
+          ok: true,
+          jobId: job.id,
+          nodeId: job.nodeId,
+          boardId: job.boardId,
+          stage: job.stage,
+          resultPath: job.resultPath,
+          generatedAt: job.generatedAt?.toISOString() ?? null,
+          backfilledAt: job.backfilledAt?.toISOString() ?? null,
+        };
+      }
       const node = await nodeRow(ctx, job.nodeId);
       const key = `generations/${args.jobId}.${extOf(args.contentType)}`;
       const bytes = Uint8Array.from(atob(args.mediaBase64), (c) => c.charCodeAt(0));
@@ -671,9 +808,19 @@ export const Actions = {
           updatedAt: now,
         })
         .where(eq(schema.nodes.id, job.nodeId));
+      const generatedAt = job.generatedAt ?? now;
       await db
         .update(schema.jobs)
-        .set({ status: "done", error: null, updatedAt: now })
+        .set({
+          status: "done",
+          stage: "backfilled",
+          generatedAt,
+          backfilledAt: now,
+          stuckSuspectedAt: null,
+          resultPath: args.resultPath ?? job.resultPath,
+          error: null,
+          updatedAt: now,
+        })
         .where(eq(schema.jobs.id, args.jobId));
       await db.insert(schema.generations).values({
         id: crypto.randomUUID(),
@@ -689,7 +836,16 @@ export const Actions = {
         .executePrivileged(contracts.removeGenInputs, { jobId: args.jobId })
         .catch(() => undefined);
       ctx.invalidateQueries();
-      return { ok: true };
+      return {
+        ok: true,
+        jobId: job.id,
+        nodeId: job.nodeId,
+        boardId: job.boardId,
+        stage: "backfilled" as const,
+        resultPath: args.resultPath ?? job.resultPath,
+        generatedAt: generatedAt.toISOString(),
+        backfilledAt: now.toISOString(),
+      };
     },
   }),
 
@@ -706,7 +862,7 @@ export const Actions = {
       const now = new Date();
       await db
         .update(schema.jobs)
-        .set({ status: "failed", error: args.error, updatedAt: now })
+        .set({ status: "failed", stage: "failed", stuckSuspectedAt: null, error: args.error, updatedAt: now })
         .where(eq(schema.jobs.id, args.jobId));
       await db
         .update(schema.nodes)
@@ -721,21 +877,24 @@ export const Actions = {
   }),
 
   checkJobs: defineAction({
-    description: "核对进行中的生成任务状态：任务已结束却未回填、或直达生图超时的节点标为失败并给出原因。",
+    description:
+      "核对进行中的生成任务：只查 pending；超 30 分钟无阶段进展只标疑似卡住不标失败（与 8 分钟提醒/30 分钟租约对齐，不误杀慢生成）；任务已结束却未回填的宽限 10 分钟后才标失败。",
     request: z.object({ boardId: z.string() }),
-    response: z.object({ ok: z.boolean(), changed: z.number() }),
+    response: z.object({ ok: z.boolean(), changed: z.number(), suspectedStuck: z.number() }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       let changed = 0;
+      let suspectedStuck = 0;
+      const nowMs = Date.now();
+      // 只查 pending，不再全表扫 job 与节点
       const pending = await db
         .select()
         .from(schema.jobs)
-        .where(eq(schema.jobs.boardId, args.boardId));
-      for (const job of pending.filter((j) => j.status === "pending")) {
-        const ageMs = Date.now() - job.createdAt.getTime();
+        .where(and(eq(schema.jobs.boardId, args.boardId), eq(schema.jobs.status, "pending")));
+      for (const job of pending) {
+        const ageMs = nowMs - job.createdAt.getTime();
         if (!job.taskId) {
-          // 派发中途失败（如参考图落盘报错）会留下无 taskId 的 pending job；
-          // 超过 2 分钟仍无 taskId 即视为派发失败，标 failed 释放节点。
+          // 派发中途失败会留下无 taskId 的 pending job；超 2 分钟视为派发失败
           if (ageMs > 2 * 60 * 1000) {
             await markJobFailed(
               ctx,
@@ -747,14 +906,8 @@ export const Actions = {
           }
           continue;
         }
-        if (ageMs > 30 * 60 * 1000) {
-          await markJobFailed(ctx, job.id, job.nodeId, "生成任务超过 30 分钟未返回，已标记失败，可重试。");
-          changed++;
-          continue;
-        }
         const status = await ctx.agent.status(job.taskId).catch(() => null);
-        if (!status) continue;
-        if (status.status === "failed") {
+        if (status?.status === "failed") {
           await markJobFailed(
             ctx,
             job.id,
@@ -762,34 +915,88 @@ export const Actions = {
             `Muse 生成任务失败：${status.failureReason ?? status.statusMessage ?? "未知原因"}`,
           );
           changed++;
-        } else if (status.status === "completed" && ageMs > 60 * 1000) {
-          await markJobFailed(ctx, job.id, job.nodeId, "Muse 任务已结束但没有回填生成结果，可重试。");
+          continue;
+        }
+        if (status?.status === "completed") {
+          // 任务已结束但未回填：从首次发现 completed 起宽限 10 分钟，
+          // 慢生成刚结束、正在压缩/回填的不误杀；宽限过后仍无回填才标失败。
+          if (!job.completedSeenAt) {
+            await db
+              .update(schema.jobs)
+              .set({ completedSeenAt: new Date(nowMs), updatedAt: new Date(nowMs) })
+              .where(eq(schema.jobs.id, job.id));
+            changed++;
+          } else if (nowMs - job.completedSeenAt.getTime() > 10 * 60 * 1000) {
+            await markJobFailed(
+              ctx,
+              job.id,
+              job.nodeId,
+              "Muse 任务已结束超过 10 分钟仍未回填生成结果，可重试。",
+            );
+            changed++;
+          }
+          continue;
+        }
+        // queued/running 或状态查不到：补记开始时间（agent 没回报阶段时）
+        if (status?.status === "running" && !job.startedAt) {
+          await db
+            .update(schema.jobs)
+            .set({
+              stage: job.stage === "dispatched" ? "generating" : job.stage,
+              startedAt: new Date(nowMs),
+              updatedAt: new Date(nowMs),
+            })
+            .where(eq(schema.jobs.id, job.id));
+          job.startedAt = new Date(nowMs);
+          if (job.stage === "dispatched") job.stage = "generating";
+          changed++;
+        }
+        // 超 30 分钟无阶段进展：只标疑似卡住（节点可见），不标失败、
+        // 不释放节点——正常慢生成（实测最长 33 分钟交片）不误杀，
+        // 是否换人由外部 30 分钟租约决定。阶段一有进展即清标记。
+        const lastProgressMs = Math.max(
+          job.progressAt?.getTime() ?? 0,
+          job.dispatchedAt?.getTime() ?? 0,
+          job.startedAt?.getTime() ?? 0,
+          job.generatedAt?.getTime() ?? 0,
+          job.createdAt.getTime(),
+        );
+        if (nowMs - lastProgressMs > 30 * 60 * 1000) {
+          suspectedStuck++;
+          if (!job.stuckSuspectedAt) {
+            await db
+              .update(schema.jobs)
+              .set({ stuckSuspectedAt: new Date(nowMs), updatedAt: new Date(nowMs) })
+              .where(eq(schema.jobs.id, job.id));
+            changed++;
+          }
+        } else if (job.stuckSuspectedAt) {
+          await db
+            .update(schema.jobs)
+            .set({ stuckSuspectedAt: null, updatedAt: new Date(nowMs) })
+            .where(eq(schema.jobs.id, job.id));
           changed++;
         }
       }
-      // 直达文生图没有 job：generating 超过 4 分钟视为超时
-      const nodeRows = await db
+      // 直达文生图没有 job：只查 generating 节点，超 10 分钟无返回标失败
+      const pendingNodeIds = new Set(pending.map((j) => j.nodeId));
+      const generatingNodes = await db
         .select()
         .from(schema.nodes)
-        .where(eq(schema.nodes.boardId, args.boardId));
-      const pendingNodeIds = new Set(
-        pending.filter((j) => j.status === "pending").map((j) => j.nodeId),
-      );
-      for (const n of nodeRows) {
-        if (
-          n.status === "generating" &&
-          !pendingNodeIds.has(n.id) &&
-          Date.now() - n.updatedAt.getTime() > 4 * 60 * 1000
-        ) {
+        .where(
+          and(eq(schema.nodes.boardId, args.boardId), eq(schema.nodes.status, "generating")),
+        );
+      for (const n of generatingNodes) {
+        if (!pendingNodeIds.has(n.id) && nowMs - n.updatedAt.getTime() > 10 * 60 * 1000) {
           await db
             .update(schema.nodes)
-            .set({ status: "failed", error: "生成超时未返回，可重试。", updatedAt: new Date() })
+            .set({ status: "failed", error: "生成超过 10 分钟未返回，可重试。", updatedAt: new Date() })
             .where(eq(schema.nodes.id, n.id));
           changed++;
         }
       }
       if (changed) ctx.invalidateQueries();
-      return { ok: true, changed };
+      return { ok: true, changed, suspectedStuck };
     },
   }),
 
@@ -821,7 +1028,7 @@ export const Actions = {
 
   exportNodeMedia: defineAction({
     description:
-      "导出节点当前媒体文件（生成图/视频）为 base64：传 nodeId 导出该节点，只传 boardId 时导出该画布最近完成的有媒体节点；返回 dataBase64、contentType、filename，默认上限 8MB，超限报错。",
+      "导出节点当前媒体文件为 base64（兜底）：优先用 getJobStatus 的 resultPath 直接取文件发送；传 nodeId 导出该节点，只传 boardId 时导出该画布最近完成的有媒体节点；返回 dataBase64、contentType、filename 与 resultPath，默认上限 8MB，超限报错。",
     request: z.object({
       nodeId: z.string().min(1).max(64).optional(),
       boardId: z.string().min(1).max(64).optional(),
@@ -836,6 +1043,7 @@ export const Actions = {
       contentType: z.string(),
       byteLength: z.number(),
       dataBase64: z.string(),
+      resultPath: z.string().nullable(),
       updatedAt: z.string(),
     }),
     privileged: [contracts.readBlobBytes],
@@ -917,6 +1125,12 @@ export const Actions = {
         byteLength = read.byteLength;
       }
       if (!dataBase64 || byteLength === 0) throw new Error("导出的文件为空，未导出。");
+      const [latestJob] = await db
+        .select()
+        .from(schema.jobs)
+        .where(eq(schema.jobs.nodeId, node.id))
+        .orderBy(desc(schema.jobs.createdAt))
+        .limit(1);
       return {
         nodeId: node.id,
         boardId: node.boardId,
@@ -926,6 +1140,7 @@ export const Actions = {
         contentType,
         byteLength,
         dataBase64,
+        resultPath: latestJob?.resultPath ?? null,
         updatedAt: node.updatedAt.toISOString(),
       };
     },
@@ -937,7 +1152,7 @@ async function markJobFailed(ctx: Ctx, jobId: string, nodeId: string, error: str
   const now = new Date();
   await db
     .update(schema.jobs)
-    .set({ status: "failed", error, updatedAt: now })
+    .set({ status: "failed", stage: "failed", stuckSuspectedAt: null, error, updatedAt: now })
     .where(eq(schema.jobs.id, jobId));
   await db
     .update(schema.nodes)
