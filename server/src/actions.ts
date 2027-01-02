@@ -87,10 +87,37 @@ async function nodeRow(ctx: Ctx, nodeId: string) {
 function extOf(contentType: string): string {
   if (contentType.includes("png")) return "png";
   if (contentType.includes("webp")) return "webp";
+  if (contentType.includes("gif")) return "gif";
   if (contentType.includes("mp4")) return "mp4";
   if (contentType.includes("webm")) return "webm";
   if (contentType.includes("quicktime")) return "mov";
   return "jpg";
+}
+
+const EXPORT_MAX_BYTES = 8 * 1024 * 1024;
+
+function fmtBytes(bytes: number): string {
+  if (bytes >= 1024 * 1024) return `${(bytes / 1024 / 1024).toFixed(2)}MB`;
+  if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)}KB`;
+  return `${bytes}B`;
+}
+
+function bytesToBase64(bytes: Uint8Array): string {
+  let binary = "";
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return btoa(binary);
+}
+
+function exportFilename(title: string, type: string, nodeId: string, contentType: string): string {
+  const base =
+    title
+      .replace(/[/\\:*?"<>|\s]+/g, "-")
+      .replace(/^-+|-+$/g, "")
+      .slice(0, 60) || `${type}-node`;
+  return `${base}-${nodeId.slice(0, 8)}.${extOf(contentType)}`;
 }
 
 export const Actions = {
@@ -401,166 +428,216 @@ export const Actions = {
     }),
     privileged: [contracts.writeGenInputs],
     async handler(ctx, args) {
-      const db = ctx.db<typeof schema>();
-      const node = await nodeRow(ctx, args.nodeId);
-      if (node.type === "text") throw new Error("文字节点不能生成，请连到图片或视频节点。");
-      if (node.status === "generating") throw new Error("这个节点正在生成中，等它完成再试。");
-      const params = parseParams(node.params);
+      const state: { started: boolean; jobId: string | null } = {
+        started: false,
+        jobId: null,
+      };
+      try {
+        const db = ctx.db<typeof schema>();
+        const node = await nodeRow(ctx, args.nodeId);
+        if (node.type === "text") throw new Error("文字节点不能生成，请连到图片或视频节点。");
+        if (node.status === "generating") throw new Error("这个节点正在生成中，等它完成再试。");
+        const params = parseParams(node.params);
 
-      // 上游文字节点拼进提示词（即梦式：文字连入即作为描述）
-      const inEdges = await db
-        .select()
-        .from(schema.edges)
-        .where(eq(schema.edges.toNode, args.nodeId))
-        .orderBy(asc(schema.edges.sort), asc(schema.edges.createdAt));
-      const upstreamTexts: string[] = [];
-      for (const e of inEdges) {
-        const [up] = await db.select().from(schema.nodes).where(eq(schema.nodes.id, e.fromNode));
-        if (up?.type === "text" && up.prompt.trim()) upstreamTexts.push(up.prompt.trim());
-      }
-      const prompt = [...upstreamTexts, node.prompt.trim()].filter(Boolean).join("\n");
-      const refs = args.references;
-      if (!prompt && refs.length === 0) {
-        throw new Error("先写提示词，或连入一张参考图再生成。");
-      }
-
-      const now = new Date();
-      await db
-        .update(schema.nodes)
-        .set({ status: "generating", error: null, updatedAt: now })
-        .where(eq(schema.nodes.id, args.nodeId));
-      ctx.invalidateQueries();
-
-      // 文生图：Muse 生图能力直达
-      if (node.type === "image" && refs.length === 0) {
-        try {
-          const orientation =
-            params.ratio === "1:1"
-              ? "square"
-              : params.ratio === "9:16" || params.ratio === "3:4"
-                ? "portrait"
-                : "landscape";
-          const media = await ctx.tool.generate_media(
-            `${prompt}\n（画面比例 ${params.ratio}）`,
-            { orientation },
-          );
-          const doneAt = new Date();
-          await db
-            .update(schema.nodes)
-            .set({
-              mediaBlobKey: media.blobKey,
-              mediaContentType: media.contentType,
-              status: "done",
-              error: null,
-              updatedAt: doneAt,
-            })
-            .where(eq(schema.nodes.id, args.nodeId));
-          await db.insert(schema.generations).values({
-            id: crypto.randomUUID(),
-            boardId: node.boardId,
-            nodeId: args.nodeId,
-            blobKey: media.blobKey,
-            contentType: media.contentType,
-            prompt,
-            params: JSON.stringify(params),
-            createdAt: doneAt,
-          });
-          ctx.invalidateQueries();
-          return { mode: "direct" as const, jobId: null };
-        } catch (e) {
-          const message = e instanceof Error ? e.message : String(e);
-          await db
-            .update(schema.nodes)
-            .set({ status: "failed", error: `Muse 生图失败：${message}`, updatedAt: new Date() })
-            .where(eq(schema.nodes.id, args.nodeId));
-          ctx.invalidateQueries();
-          throw new Error(`Muse 生图失败：${message}`);
+        // 上游文字节点拼进提示词（即梦式：文字连入即作为描述）
+        const inEdges = await db
+          .select()
+          .from(schema.edges)
+          .where(eq(schema.edges.toNode, args.nodeId))
+          .orderBy(asc(schema.edges.sort), asc(schema.edges.createdAt));
+        const upstreamTexts: string[] = [];
+        for (const e of inEdges) {
+          const [up] = await db.select().from(schema.nodes).where(eq(schema.nodes.id, e.fromNode));
+          if (up?.type === "text" && up.prompt.trim()) upstreamTexts.push(up.prompt.trim());
         }
-      }
+        const prompt = [...upstreamTexts, node.prompt.trim()].filter(Boolean).join("\n");
+        const refs = args.references;
+        if (!prompt && refs.length === 0) {
+          throw new Error("先写提示词，或连入一张参考图再生成。");
+        }
 
-      // 图生图 / 文生视频 / 图生视频：派发 Muse 生成任务
-      const jobId = crypto.randomUUID();
-      const kind = node.type === "video" ? ("video" as const) : ("image" as const);
-      await db.insert(schema.jobs).values({
-        id: jobId,
-        boardId: node.boardId,
-        nodeId: args.nodeId,
-        kind,
-        status: "pending",
-        createdAt: now,
-        updatedAt: now,
-      });
-
-      let refPaths: string[] = [];
-      if (refs.length) {
-        const written = await ctx.executePrivileged(contracts.writeGenInputs, {
-          jobId,
-          files: refs.map((r) => ({
-            dataBase64: r.dataBase64,
-            ext: (extOf(r.contentType) === "png"
-              ? "png"
-              : extOf(r.contentType) === "webp"
-                ? "webp"
-                : "jpg") as "jpg" | "png" | "webp",
-          })),
-        });
-        refPaths = written.paths;
-      }
-
-      const roleLabel = (role: string) =>
-        role === "first" ? "首帧图" : role === "last" ? "尾帧图" : "参考图";
-      const refLines = refs
-        .map((r, i) => `- ${roleLabel(r.role)}：${refPaths[i] ?? ""}`)
-        .join("\n");
-      const modeLabel =
-        kind === "image"
-          ? "图生图"
-          : refs.length === 0
-            ? "文生视频"
-            : params.mode === "first_last"
-              ? "图生视频（首尾帧）"
-              : "图生视频（全能参考）";
-      const taskMessage = [
-        `你是「无限画布」Space 的生成任务执行者。用 Muse 自身的媒体生成能力完成下面这次${modeLabel}，不要接第三方生成服务，不要给用户发消息，不要做其他事。`,
-        ``,
-        `任务ID（jobId）：${jobId}`,
-        `画布 slug：wu-xian-hua-bu`,
-        `生成类型：${modeLabel}`,
-        `提示词：${prompt || "（无文字提示词，按参考图自然延展）"}`,
-        `参数：比例 ${params.ratio}${kind === "video" ? `，时长约 ${params.duration} 秒，分辨率 ${params.resolution}` : ""}`,
-        refs.length ? `参考文件（本地路径）：\n${refLines}` : `参考文件：无`,
-        ``,
-        `执行要求：`,
-        kind === "video"
-          ? `1. 调用 Muse 的生视频能力（media.generate_video）生成视频：把提示词、比例、时长写进 task；有参考图时把参考文件路径放进 files（首帧图必须作为第一帧参考，尾帧图说明为结尾画面，全能参考说明为人物/场景参考）。`
-          : `1. 调用 Muse 的生图能力（media.image_gen）生成图片：参考图放进 images，提示词写清要改什么、保留什么，比例 ${params.ratio}。`,
-        `2. 等生成真正完成并拿到结果文件路径。若文件大于 8MB，先用 ffmpeg 压缩到 8MB 以内（保持比例与时长）再回填。`,
-        `3. 生成成功后，调用 artifact action 回填结果：slug=wu-xian-hua-bu，action=completeGeneration，args={"jobId":"${jobId}","mediaBase64":{"$file":"<结果文件绝对路径>"},"contentType":"${kind === "video" ? "video/mp4" : "image/jpeg"}"}（contentType 按实际文件改）。`,
-        `4. 若生成失败（额度不足、被拦截、超时等），调用 action=failGeneration，args={"jobId":"${jobId}","error":"<具体失败原因>"}，不要重试超过一次，不要用占位图或旧文件冒充结果。`,
-      ].join("\n");
-
-      const sent = await ctx.agent.spawnTask(taskMessage, {
-        expectsAction: "completeGeneration",
-        dedupeKey: jobId,
-      });
-      if (!sent.ok) {
-        await db
-          .update(schema.jobs)
-          .set({ status: "failed", error: sent.error, updatedAt: new Date() })
-          .where(eq(schema.jobs.id, jobId));
+        const now = new Date();
         await db
           .update(schema.nodes)
-          .set({ status: "failed", error: `派发 Muse 生成任务失败：${sent.error}`, updatedAt: new Date() })
+          .set({ status: "generating", error: null, updatedAt: now })
           .where(eq(schema.nodes.id, args.nodeId));
+        state.started = true;
         ctx.invalidateQueries();
-        throw new Error(`派发 Muse 生成任务失败：${sent.error}`);
+
+        // 文生图：Muse 生图能力直达
+        if (node.type === "image" && refs.length === 0) {
+          try {
+            const orientation =
+              params.ratio === "1:1"
+                ? "square"
+                : params.ratio === "9:16" || params.ratio === "3:4"
+                  ? "portrait"
+                  : "landscape";
+            const media = await ctx.tool.generate_media(
+              `${prompt}\n（画面比例 ${params.ratio}）`,
+              { orientation },
+            );
+            const doneAt = new Date();
+            await db
+              .update(schema.nodes)
+              .set({
+                mediaBlobKey: media.blobKey,
+                mediaContentType: media.contentType,
+                status: "done",
+                error: null,
+                updatedAt: doneAt,
+              })
+              .where(eq(schema.nodes.id, args.nodeId));
+            await db.insert(schema.generations).values({
+              id: crypto.randomUUID(),
+              boardId: node.boardId,
+              nodeId: args.nodeId,
+              blobKey: media.blobKey,
+              contentType: media.contentType,
+              prompt,
+              params: JSON.stringify(params),
+              createdAt: doneAt,
+            });
+            ctx.invalidateQueries();
+            return { mode: "direct" as const, jobId: null };
+          } catch (e) {
+            const message = e instanceof Error ? e.message : String(e);
+            await db
+              .update(schema.nodes)
+              .set({ status: "failed", error: `Muse 生图失败：${message}`, updatedAt: new Date() })
+              .where(eq(schema.nodes.id, args.nodeId));
+            ctx.invalidateQueries();
+            throw new Error(`Muse 生图失败：${message}`);
+          }
+        }
+
+        // 图生图 / 文生视频 / 图生视频：派发 Muse 生成任务
+        const jobId = crypto.randomUUID();
+        state.jobId = jobId;
+        const kind = node.type === "video" ? ("video" as const) : ("image" as const);
+        await db.insert(schema.jobs).values({
+          id: jobId,
+          boardId: node.boardId,
+          nodeId: args.nodeId,
+          kind,
+          status: "pending",
+          createdAt: now,
+          updatedAt: now,
+        });
+
+        let refPaths: string[] = [];
+        let refFallbackPaths: string[] = [];
+        if (refs.length) {
+          const written = await ctx.executePrivileged(contracts.writeGenInputs, {
+            jobId,
+            files: refs.map((r) => ({
+              dataBase64: r.dataBase64,
+              ext: (extOf(r.contentType) === "png"
+                ? "png"
+                : extOf(r.contentType) === "webp"
+                  ? "webp"
+                  : "jpg") as "jpg" | "png" | "webp",
+            })),
+          });
+          refPaths = written.paths;
+          refFallbackPaths = written.fallbackPaths;
+        }
+
+        const roleLabel = (role: string) =>
+          role === "first" ? "首帧图" : role === "last" ? "尾帧图" : "参考图";
+        const refLines = refs
+          .map((r, i) => {
+            const fallback = refFallbackPaths[i];
+            return `- ${roleLabel(r.role)}：${refPaths[i] ?? ""}${fallback ? `（备用路径：${fallback}，首选不存在时用备用）` : ""}`;
+          })
+          .join("\n");
+        const modeLabel =
+          kind === "image"
+            ? "图生图"
+            : refs.length === 0
+              ? "文生视频"
+              : params.mode === "first_last"
+                ? "图生视频（首尾帧）"
+                : "图生视频（全能参考）";
+        const taskMessage = [
+          `你是「无限画布」Space 的生成任务执行者。用 Muse 自身的媒体生成能力完成下面这次${modeLabel}，不要接第三方生成服务，不要给用户发消息，不要做其他事。`,
+          ``,
+          `任务ID（jobId）：${jobId}`,
+          `画布 slug：wu-xian-hua-bu，画布ID（boardId）：${node.boardId}，节点ID（nodeId）：${args.nodeId}`,
+          `生成类型：${modeLabel}`,
+          `提示词：${prompt || "（无文字提示词，按参考图自然延展）"}`,
+          `参数：比例 ${params.ratio}${kind === "video" ? `，时长约 ${params.duration} 秒，分辨率 ${params.resolution}` : ""}`,
+          refs.length ? `参考文件（本地路径）：\n${refLines}` : `参考文件：无`,
+          ``,
+          `执行要求：`,
+          kind === "video"
+            ? `1. 调用 Muse 的生视频能力（media.generate_video）生成视频：把提示词、比例、时长写进 task；有参考图时把参考文件路径放进 files（首帧图必须作为第一帧参考，尾帧图说明为结尾画面，全能参考说明为人物/场景参考）。`
+            : `1. 调用 Muse 的生图能力（media.image_gen）生成图片：参考图放进 images，提示词写清要改什么、保留什么，比例 ${params.ratio}。`,
+          `2. 等生成真正完成并拿到结果文件路径。若文件大于 8MB，先用 ffmpeg 压缩到 8MB 以内（保持比例与时长）再回填。`,
+          `3. 生成成功后，调用 artifact action 回填结果：slug=wu-xian-hua-bu，action=completeGeneration，args={"jobId":"${jobId}","mediaBase64":{"$file":"<结果文件绝对路径>"},"contentType":"${kind === "video" ? "video/mp4" : "image/jpeg"}"}（contentType 按实际文件改）。`,
+          `4. 若生成失败（额度不足、被拦截、超时等），调用 action=failGeneration，args={"jobId":"${jobId}","error":"<具体失败原因>"}，不要重试超过一次，不要用占位图或旧文件冒充结果。`,
+          `5. 回填后若要把成品取回画布外（如发 Discord），调用 action=exportNodeMedia，args={"nodeId":"${args.nodeId}"}，返回 dataBase64+contentType+filename（默认上限 8MB）。`,
+        ].join("\n");
+
+        const sent = await ctx.agent.spawnTask(taskMessage, {
+          expectsAction: "completeGeneration",
+          dedupeKey: jobId,
+        });
+        if (!sent.ok) {
+          await db
+            .update(schema.jobs)
+            .set({ status: "failed", error: sent.error, updatedAt: new Date() })
+            .where(eq(schema.jobs.id, jobId));
+          await db
+            .update(schema.nodes)
+            .set({ status: "failed", error: `派发 Muse 生成任务失败：${sent.error}`, updatedAt: new Date() })
+            .where(eq(schema.nodes.id, args.nodeId));
+          ctx.invalidateQueries();
+          throw new Error(`派发 Muse 生成任务失败：${sent.error}`);
+        }
+        await db
+          .update(schema.jobs)
+          .set({ taskId: sent.taskId, updatedAt: new Date() })
+          .where(eq(schema.jobs.id, jobId));
+        ctx.invalidateQueries();
+        return { mode: "task" as const, jobId };
+      } catch (e) {
+        // 全程兜底：只要已经把节点置为 generating，任何失败都必须把节点
+        // （和已建的 job）标 failed 并记录原因，绝不卡在 generating。
+        const message = e instanceof Error ? e.message : String(e);
+        if (state.started) {
+          const db = ctx.db<typeof schema>();
+          const [current] = await db
+            .select()
+            .from(schema.nodes)
+            .where(eq(schema.nodes.id, args.nodeId))
+            .catch(() => []);
+          if (current?.status === "generating") {
+            await db
+              .update(schema.nodes)
+              .set({ status: "failed", error: message, updatedAt: new Date() })
+              .where(eq(schema.nodes.id, args.nodeId))
+              .catch(() => undefined);
+          }
+          if (state.jobId) {
+            const [job] = await db
+              .select()
+              .from(schema.jobs)
+              .where(eq(schema.jobs.id, state.jobId))
+              .catch(() => []);
+            // 只标仍 pending 的 job：已回填 done 的不回退成 failed
+            if (job?.status === "pending") {
+              await db
+                .update(schema.jobs)
+                .set({ status: "failed", error: message, updatedAt: new Date() })
+                .where(eq(schema.jobs.id, state.jobId))
+                .catch(() => undefined);
+            }
+          }
+          ctx.invalidateQueries();
+        }
+        throw e instanceof Error ? e : new Error(message);
       }
-      await db
-        .update(schema.jobs)
-        .set({ taskId: sent.taskId, updatedAt: new Date() })
-        .where(eq(schema.jobs.id, jobId));
-      ctx.invalidateQueries();
-      return { mode: "task" as const, jobId };
     },
   }),
 
@@ -655,8 +732,21 @@ export const Actions = {
         .from(schema.jobs)
         .where(eq(schema.jobs.boardId, args.boardId));
       for (const job of pending.filter((j) => j.status === "pending")) {
-        if (!job.taskId) continue;
         const ageMs = Date.now() - job.createdAt.getTime();
+        if (!job.taskId) {
+          // 派发中途失败（如参考图落盘报错）会留下无 taskId 的 pending job；
+          // 超过 2 分钟仍无 taskId 即视为派发失败，标 failed 释放节点。
+          if (ageMs > 2 * 60 * 1000) {
+            await markJobFailed(
+              ctx,
+              job.id,
+              job.nodeId,
+              "生成任务派发未完成（无任务ID）超过 2 分钟，已标记失败，可重试。",
+            );
+            changed++;
+          }
+          continue;
+        }
         if (ageMs > 30 * 60 * 1000) {
           await markJobFailed(ctx, job.id, job.nodeId, "生成任务超过 30 分钟未返回，已标记失败，可重试。");
           changed++;
@@ -726,6 +816,118 @@ export const Actions = {
         .where(eq(schema.nodes.id, gen.nodeId));
       ctx.invalidateQueries();
       return { ok: true };
+    },
+  }),
+
+  exportNodeMedia: defineAction({
+    description:
+      "导出节点当前媒体文件（生成图/视频）为 base64：传 nodeId 导出该节点，只传 boardId 时导出该画布最近完成的有媒体节点；返回 dataBase64、contentType、filename，默认上限 8MB，超限报错。",
+    request: z.object({
+      nodeId: z.string().min(1).max(64).optional(),
+      boardId: z.string().min(1).max(64).optional(),
+      maxBytes: z.number().int().min(1024).max(EXPORT_MAX_BYTES).default(EXPORT_MAX_BYTES),
+    }),
+    response: z.object({
+      nodeId: z.string(),
+      boardId: z.string(),
+      nodeType: z.enum(["text", "image", "video"]),
+      title: z.string(),
+      filename: z.string(),
+      contentType: z.string(),
+      byteLength: z.number(),
+      dataBase64: z.string(),
+      updatedAt: z.string(),
+    }),
+    privileged: [contracts.readBlobBytes],
+    async handler(ctx, args) {
+      if (!args.nodeId && !args.boardId) {
+        throw new Error("请提供 nodeId（导出指定节点）或 boardId（导出画布最近完成的媒体节点）。");
+      }
+      const db = ctx.db<typeof schema>();
+      let node: typeof schema.nodes.$inferSelect;
+      if (args.nodeId) {
+        node = await nodeRow(ctx, args.nodeId);
+        if (args.boardId && node.boardId !== args.boardId) {
+          throw new Error("这个节点不在所给画布上，请核对 nodeId 与 boardId。");
+        }
+      } else {
+        const boardId = args.boardId ?? "";
+        await boardRow(ctx, boardId);
+        const rows = await db
+          .select()
+          .from(schema.nodes)
+          .where(eq(schema.nodes.boardId, boardId));
+        const withMedia = rows
+          .filter((r) => r.mediaBlobKey)
+          .sort((a, b) => {
+            const doneRank = (r: typeof a) => (r.status === "done" ? 0 : 1);
+            return (
+              doneRank(a) - doneRank(b) ||
+              b.updatedAt.getTime() - a.updatedAt.getTime()
+            );
+          });
+        const picked = withMedia[0];
+        if (!picked) throw new Error("这块画布上还没有带媒体的节点，无文件可导出。");
+        node = picked;
+      }
+      if (!node.mediaBlobKey) {
+        throw new Error(
+          node.status === "generating"
+            ? "这个节点还在生成中，等它完成后再导出。"
+            : "这个节点还没有媒体文件（未生成或未上传），无文件可导出。",
+        );
+      }
+      const meta = await ctx.blobs.head(node.mediaBlobKey).catch(() => null);
+      if (!meta) throw new Error("节点媒体文件不存在，可能已被清理，无法导出。");
+      const sizeBytes = meta.sizeBytes || meta.size;
+      if (sizeBytes > args.maxBytes) {
+        throw new Error(
+          `文件 ${fmtBytes(sizeBytes)} 超过导出上限 ${fmtBytes(args.maxBytes)}，未导出。`,
+        );
+      }
+      const contentType = node.mediaContentType || meta.contentType || "application/octet-stream";
+
+      // getUrl 若给出绝对地址就直接取字节；相对路径（本地运行时）走特权读盘。
+      let dataBase64: string | null = null;
+      let byteLength = 0;
+      const url = await ctx.blobs.getUrl(node.mediaBlobKey).catch(() => "");
+      if (/^https?:\/\//.test(url)) {
+        const resp = await fetch(url).catch(() => null);
+        if (resp?.ok) {
+          const bytes = new Uint8Array(await resp.arrayBuffer());
+          if (bytes.length > args.maxBytes) {
+            throw new Error(
+              `文件 ${fmtBytes(bytes.length)} 超过导出上限 ${fmtBytes(args.maxBytes)}，未导出。`,
+            );
+          }
+          dataBase64 = bytesToBase64(bytes);
+          byteLength = bytes.length;
+        }
+      }
+      if (dataBase64 === null) {
+        const read = await ctx.executePrivileged(contracts.readBlobBytes, {
+          spaceDir: ctx.spaceDir,
+          slug: ctx.slug,
+          key: node.mediaBlobKey,
+          etag: meta.etag ?? "",
+          sizeBytes,
+          maxBytes: args.maxBytes,
+        });
+        dataBase64 = read.dataBase64;
+        byteLength = read.byteLength;
+      }
+      if (!dataBase64 || byteLength === 0) throw new Error("导出的文件为空，未导出。");
+      return {
+        nodeId: node.id,
+        boardId: node.boardId,
+        nodeType: node.type,
+        title: node.title,
+        filename: exportFilename(node.title, node.type, node.id, contentType),
+        contentType,
+        byteLength,
+        dataBase64,
+        updatedAt: node.updatedAt.toISOString(),
+      };
     },
   }),
 } satisfies ActionsModule;
