@@ -71,6 +71,10 @@ export const jobs = sqliteTable("jobs", {
   // 不必再 exportNodeMedia 把同一文件 base64 取一遍。
   resultPath: text("result_path"),
   taskId: text("task_id"),
+  // Discord 任务卡号（与上面 agent spawn 的 task_id 区分）：task_id 贯穿
+  // 任务卡→画布→云端，同一卡号+节点 pending/done 唯一（迁移 0005 部分
+  // 唯一索引），重复 generate 直接返回已有 job，不重复烧额度；失败后可重试。
+  cardTaskId: text("card_task_id"),
   error: text("error"),
   createdAt: ts("created_at"),
   updatedAt: ts("updated_at"),
