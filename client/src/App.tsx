@@ -30,6 +30,31 @@ const FIELDS = actionFields<typeof Actions>();
 
 type NodeType = "text" | "image" | "video";
 type NodeStatus = "idle" | "generating" | "done" | "failed";
+type JobStage = "dispatched" | "generating" | "generated" | "backfilled" | "failed";
+
+interface NodeJob {
+  id: string;
+  nodeId: string;
+  kind: "image" | "video";
+  status: "pending" | "done" | "failed";
+  stage: JobStage;
+  dispatchedAt: string | null;
+  startedAt: string | null;
+  generatedAt: string | null;
+  backfilledAt: string | null;
+  stuckSuspectedAt: string | null;
+  resultPath: string | null;
+  error: string | null;
+  createdAt: string;
+}
+
+const STAGE_LABEL: Record<JobStage, string> = {
+  dispatched: "已派发，等待 Muse 开始",
+  generating: "Muse 生成中",
+  generated: "已生成，回填中",
+  backfilled: "已回填到节点",
+  failed: "生成失败",
+};
 
 interface CanvasNode {
   id: string;
@@ -44,6 +69,7 @@ interface CanvasNode {
   mediaContentType: string | null;
   status: NodeStatus;
   error: string | null;
+  job: NodeJob | null;
   updatedAt: string;
 }
 
@@ -248,7 +274,8 @@ export function App() {
         if (
           server.status === n.status &&
           server.mediaUrl === n.mediaUrl &&
-          server.error === n.error
+          server.error === n.error &&
+          JSON.stringify(server.job) === JSON.stringify(n.job)
         ) {
           return n;
         }
@@ -256,6 +283,7 @@ export function App() {
           ...n,
           status: server.status,
           error: server.error,
+          job: server.job,
           mediaUrl: server.mediaUrl,
           mediaContentType: server.mediaContentType,
           updatedAt: server.updatedAt,
@@ -277,7 +305,7 @@ export function App() {
     const t = window.setInterval(() => {
       setNowTick(Date.now());
       checkJobsMut.mutate(activeBoardId);
-    }, 6000);
+    }, 15000);
     const tick = window.setInterval(() => setNowTick(Date.now()), 1000);
     return () => {
       window.clearInterval(t);
@@ -360,6 +388,7 @@ export function App() {
         mediaContentType: null,
         status: "idle",
         error: null,
+        job: null,
         updatedAt: new Date().toISOString(),
       };
       setNodes((prev) => [...prev, node]);
@@ -384,6 +413,7 @@ export function App() {
       mediaContentType: null,
       status: "idle",
       error: null,
+      job: null,
       updatedAt: new Date().toISOString(),
     };
     setNodes((prev) => [
@@ -444,6 +474,7 @@ export function App() {
         y: node.y + 36,
         status: node.mediaUrl ? "done" : "idle",
         error: null,
+        job: null,
       };
       setNodes((prev) => [...prev, copy]);
       setSelectedId(copy.id);
@@ -1270,6 +1301,36 @@ export function App() {
                   </span>
                 </div>
 
+                {selected.job && (
+                  <div className="mt-3 rounded-xl bg-[var(--bg)] px-3 py-2 text-xs leading-6 text-[var(--dim)]">
+                    <p>
+                      生成阶段：
+                      <span className="text-[var(--text)]">{STAGE_LABEL[selected.job.stage]}</span>
+                      {selected.job.stuckSuspectedAt && selected.job.status === "pending" && (
+                        <span className="text-[var(--warn)]">
+                          {" "}· 疑似卡住（超 30 分钟无进展，未标失败，慢生成不会被误杀）
+                        </span>
+                      )}
+                    </p>
+                    <p className="tabular-nums">
+                      {[
+                        ["派发", selected.job.dispatchedAt],
+                        ["开始生成", selected.job.startedAt],
+                        ["生成完成", selected.job.generatedAt],
+                        ["回填", selected.job.backfilledAt],
+                      ]
+                        .filter(([, t]) => t)
+                        .map(([label, t]) => `${label} ${new Date(t as string).toLocaleTimeString()}`)
+                        .join(" · ")}
+                    </p>
+                    {selected.job.resultPath && (
+                      <p className="break-all">
+                        结果文件：<span className="select-all text-[var(--text)]">{selected.job.resultPath}</span>
+                      </p>
+                    )}
+                  </div>
+                )}
+
                 {selected.status === "failed" && selected.error && (
                   <p role="alert" className="mt-3 rounded-xl bg-[var(--bad)]/12 px-3 py-2 text-sm leading-6 text-[var(--bad)]">
                     {selected.error}
@@ -1460,10 +1521,13 @@ function NodeCard({
 }) {
   const bodyH = bodyHeight(node);
   const isVideo = (node.mediaContentType ?? "").startsWith("video/");
+  const stageStart =
+    node.job?.startedAt ?? node.job?.dispatchedAt ?? node.job?.createdAt ?? node.updatedAt;
   const elapsedSec = Math.max(
     0,
-    Math.floor((nowTick - new Date(node.updatedAt).getTime()) / 1000),
+    Math.floor((nowTick - new Date(stageStart).getTime()) / 1000),
   );
+  const stuckSuspected = !!node.job?.stuckSuspectedAt && node.job.status === "pending";
   const elapsed = `${Math.floor(elapsedSec / 60)}:${String(elapsedSec % 60).padStart(2, "0")}`;
   const Icon = node.type === "text" ? Type : node.type === "image" ? ImageIcon : Video;
 
@@ -1507,7 +1571,8 @@ function NodeCard({
         </span>
         {node.status === "generating" && (
           <span className="flex shrink-0 items-center gap-1 text-[11px] text-[var(--warn)]">
-            <Loader2 size={12} className="canvas-spinner" aria-hidden /> 生成中 {elapsed}
+            <Loader2 size={12} className="canvas-spinner" aria-hidden />
+            {stuckSuspected ? "疑似卡住" : node.job ? STAGE_LABEL[node.job.stage] : "生成中"} {elapsed}
           </span>
         )}
         {node.status === "done" && node.mediaUrl && (
@@ -1580,9 +1645,21 @@ function NodeCard({
             {node.status === "generating" && (
               <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-black/82 px-4 text-center text-white">
                 <Loader2 size={26} className="canvas-spinner" aria-hidden />
-                <p className="canvas-pulse text-sm">Muse 正在生成… {elapsed}</p>
-                {node.type === "video" && (
-                  <p className="text-xs leading-5 text-white/70">视频通常需要几分钟，可先去编辑其他节点</p>
+                <p className="canvas-pulse text-sm">
+                  {node.job ? STAGE_LABEL[node.job.stage] : "Muse 正在生成"}… {elapsed}
+                </p>
+                {stuckSuspected ? (
+                  <p className="text-xs leading-5 text-[var(--warn)]">
+                    超 30 分钟无阶段进展，疑似卡住；未标失败，慢生成不会被误杀
+                  </p>
+                ) : elapsedSec > 8 * 60 ? (
+                  <p className="text-xs leading-5 text-white/70">
+                    已超过 8 分钟仍在生成，阶段有进展就不会被判失败
+                  </p>
+                ) : (
+                  node.type === "video" && (
+                    <p className="text-xs leading-5 text-white/70">视频通常需要几分钟，可先去编辑其他节点</p>
+                  )
                 )}
               </div>
             )}
