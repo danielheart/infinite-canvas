@@ -43,6 +43,7 @@ interface NodeJob {
   generatedAt: string | null;
   backfilledAt: string | null;
   stuckSuspectedAt: string | null;
+  taskId: string | null;
   resultPath: string | null;
   error: string | null;
   createdAt: string;
@@ -1323,6 +1324,7 @@ export function App() {
                         .map(([label, t]) => `${label} ${new Date(t as string).toLocaleTimeString()}`)
                         .join(" · ")}
                     </p>
+                    {selected.job.taskId && <p>任务卡：{selected.job.taskId}</p>}
                     {selected.job.resultPath && (
                       <p className="break-all">
                         结果文件：<span className="select-all text-[var(--text)]">{selected.job.resultPath}</span>
