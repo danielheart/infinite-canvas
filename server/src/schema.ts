@@ -50,6 +50,26 @@ export const jobs = sqliteTable("jobs", {
   status: text("status", { enum: ["pending", "done", "failed"] })
     .notNull()
     .default("pending"),
+  // 阶段：dispatched 已派发 / generating agent 已开始生成 /
+  // generated 已生成待回填 / backfilled 已回填 / failed 失败。
+  // 各阶段时间单独记，节点上能看到卡在哪一步；疑似卡住只标记不标失败。
+  stage: text("stage", {
+    enum: ["dispatched", "generating", "generated", "backfilled", "failed"],
+  })
+    .notNull()
+    .default("dispatched"),
+  dispatchedAt: integer("dispatched_at", { mode: "timestamp_ms" }),
+  startedAt: integer("started_at", { mode: "timestamp_ms" }),
+  generatedAt: integer("generated_at", { mode: "timestamp_ms" }),
+  backfilledAt: integer("backfilled_at", { mode: "timestamp_ms" }),
+  completedSeenAt: integer("completed_seen_at", { mode: "timestamp_ms" }),
+  stuckSuspectedAt: integer("stuck_suspected_at", { mode: "timestamp_ms" }),
+  // 最近一次阶段进展（派发/阶段回报/生成完成）：疑似卡住以它为准，
+  // 阶段回报即续期；checkJobs 自己的标记不更新它，避免自激振荡。
+  progressAt: integer("progress_at", { mode: "timestamp_ms" }),
+  // 生成结果文件的本地路径：伙伴直接拿路径发 Discord，
+  // 不必再 exportNodeMedia 把同一文件 base64 取一遍。
+  resultPath: text("result_path"),
   taskId: text("task_id"),
   error: text("error"),
   createdAt: ts("created_at"),
