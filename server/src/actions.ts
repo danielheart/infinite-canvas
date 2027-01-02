@@ -58,6 +58,8 @@ const jobOut = z.object({
   generatedAt: z.string().nullable(),
   backfilledAt: z.string().nullable(),
   stuckSuspectedAt: z.string().nullable(),
+  // Discord 任务卡号；手动创作无卡号时为 null
+  taskId: z.string().nullable(),
   resultPath: z.string().nullable(),
   error: z.string().nullable(),
   createdAt: z.string(),
@@ -75,10 +77,56 @@ function jobToOut(j: JobRow): z.infer<typeof jobOut> {
     generatedAt: j.generatedAt?.toISOString() ?? null,
     backfilledAt: j.backfilledAt?.toISOString() ?? null,
     stuckSuspectedAt: j.stuckSuspectedAt?.toISOString() ?? null,
+    taskId: j.cardTaskId,
     resultPath: j.resultPath,
     error: j.error,
     createdAt: j.createdAt.toISOString(),
   };
+}
+
+async function isLatestJobForNode(ctx: Ctx, job: JobRow): Promise<boolean> {
+  const db = ctx.db<typeof schema>();
+  const [latest] = await db
+    .select({ id: schema.jobs.id })
+    .from(schema.jobs)
+    .where(eq(schema.jobs.nodeId, job.nodeId))
+    .orderBy(desc(schema.jobs.createdAt), desc(schema.jobs.id))
+    .limit(1);
+  return latest?.id === job.id;
+}
+
+async function findDedupedJob(
+  ctx: Ctx,
+  cardTaskId: string,
+  nodeId: string,
+): Promise<JobRow | null> {
+  const db = ctx.db<typeof schema>();
+  const [hit] = await db
+    .select()
+    .from(schema.jobs)
+    .where(
+      and(
+        eq(schema.jobs.cardTaskId, cardTaskId),
+        eq(schema.jobs.nodeId, nodeId),
+        inArray(schema.jobs.status, ["pending", "done"]),
+      ),
+    )
+    .orderBy(desc(schema.jobs.createdAt))
+    .limit(1);
+  return hit ?? null;
+}
+
+function dedupedReturn(hit: JobRow) {
+  return {
+    mode: hit.kind === "image" && !hit.taskId ? ("direct" as const) : ("task" as const),
+    jobId: hit.id,
+    deduped: true,
+  };
+}
+
+function isUniqueViolation(e: unknown): boolean {
+  const message = e instanceof Error ? e.message : String(e);
+  return /unique constraint|jobs_card_task_node_active_unique/i.test(message);
 }
 
 const nodeOut = z.object({
@@ -457,9 +505,10 @@ export const Actions = {
 
   generate: defineAction({
     description:
-      "对图片/视频节点发起生成：文生图直接调用 Muse 生图；图生图、文生视频、图生视频派发 Muse 生成任务，完成后回填节点。",
+      "对图片/视频节点发起生成：文生图直接调用 Muse 生图；图生图、文生视频、图生视频派发 Muse 生成任务，完成后回填节点。带 Discord 任务卡号 taskId 时幂等：同一卡号+节点已有 pending/done 任务直接返回已有 jobId，不重复派发。",
     request: z.object({
       nodeId: z.string(),
+      taskId: z.string().regex(/^[A-Za-z0-9_-]{1,64}$/).optional(),
       references: z
         .array(
           z.object({
@@ -474,6 +523,7 @@ export const Actions = {
     response: z.object({
       mode: z.enum(["direct", "task"]),
       jobId: z.string().nullable(),
+      deduped: z.boolean(),
     }),
     privileged: [contracts.writeGenInputs],
     async handler(ctx, args) {
@@ -485,6 +535,11 @@ export const Actions = {
         const db = ctx.db<typeof schema>();
         const node = await nodeRow(ctx, args.nodeId);
         if (node.type === "text") throw new Error("文字节点不能生成，请连到图片或视频节点。");
+        // 幂等：同一任务卡+节点已有 pending/done job 直接返回，不重复派发烧额度
+        if (args.taskId) {
+          const hit = await findDedupedJob(ctx, args.taskId, args.nodeId);
+          if (hit) return dedupedReturn(hit);
+        }
         if (node.status === "generating") throw new Error("这个节点正在生成中，等它完成再试。");
         const params = parseParams(node.params);
 
@@ -513,8 +568,37 @@ export const Actions = {
         state.started = true;
         ctx.invalidateQueries();
 
-        // 文生图：Muse 生图能力直达
+        // 文生图：Muse 生图能力直达（带任务卡号时也记 job，task_id 贯穿可查）
         if (node.type === "image" && refs.length === 0) {
+          let directJobId: string | null = null;
+          if (args.taskId) {
+            directJobId = crypto.randomUUID();
+            state.jobId = directJobId;
+            try {
+              await db.insert(schema.jobs).values({
+                id: directJobId,
+                boardId: node.boardId,
+                nodeId: args.nodeId,
+                kind: "image",
+                status: "pending",
+                stage: "generating",
+                cardTaskId: args.taskId,
+                dispatchedAt: now,
+                startedAt: now,
+                progressAt: now,
+                createdAt: now,
+                updatedAt: now,
+              });
+            } catch (e) {
+              // 并发同 taskId：另一个已建 job 并在生成，撞唯一约束时
+              // 重查已有 job 以 deduped 返回，不进失败 catch、不动节点状态
+              if (isUniqueViolation(e)) {
+                const hit = await findDedupedJob(ctx, args.taskId, args.nodeId);
+                if (hit) return dedupedReturn(hit);
+              }
+              throw e;
+            }
+          }
           try {
             const orientation =
               params.ratio === "1:1"
@@ -547,10 +631,30 @@ export const Actions = {
               params: JSON.stringify(params),
               createdAt: doneAt,
             });
+            if (directJobId) {
+              await db
+                .update(schema.jobs)
+                .set({
+                  status: "done",
+                  stage: "backfilled",
+                  generatedAt: doneAt,
+                  backfilledAt: doneAt,
+                  progressAt: doneAt,
+                  updatedAt: doneAt,
+                })
+                .where(eq(schema.jobs.id, directJobId));
+            }
             ctx.invalidateQueries();
-            return { mode: "direct" as const, jobId: null };
+            return { mode: "direct" as const, jobId: directJobId, deduped: false };
           } catch (e) {
             const message = e instanceof Error ? e.message : String(e);
+            if (directJobId) {
+              await db
+                .update(schema.jobs)
+                .set({ status: "failed", stage: "failed", error: message, updatedAt: new Date() })
+                .where(eq(schema.jobs.id, directJobId))
+                .catch(() => undefined);
+            }
             await db
               .update(schema.nodes)
               .set({ status: "failed", error: `Muse 生图失败：${message}`, updatedAt: new Date() })
@@ -564,17 +668,28 @@ export const Actions = {
         const jobId = crypto.randomUUID();
         state.jobId = jobId;
         const kind = node.type === "video" ? ("video" as const) : ("image" as const);
-        await db.insert(schema.jobs).values({
-          id: jobId,
-          boardId: node.boardId,
-          nodeId: args.nodeId,
-          kind,
-          status: "pending",
-          stage: "dispatched",
-          progressAt: now,
-          createdAt: now,
-          updatedAt: now,
-        });
+        try {
+          await db.insert(schema.jobs).values({
+            id: jobId,
+            boardId: node.boardId,
+            nodeId: args.nodeId,
+            kind,
+            status: "pending",
+            stage: "dispatched",
+            cardTaskId: args.taskId ?? null,
+            progressAt: now,
+            createdAt: now,
+            updatedAt: now,
+          });
+        } catch (e) {
+          // 并发同 taskId 撞部分唯一索引：重查已有 job 以 deduped 返回，
+          // 不进外层失败 catch（否则会把正在生成的节点标 failed）
+          if (args.taskId && isUniqueViolation(e)) {
+            const hit = await findDedupedJob(ctx, args.taskId, args.nodeId);
+            if (hit) return dedupedReturn(hit);
+          }
+          throw e;
+        }
 
         // 参考图单写一个确定路径（主目录失败才退临时目录，见 privileged），
         // 任务消息只给这一个路径，agent 不用试探。
@@ -609,17 +724,17 @@ export const Actions = {
                 : "图生视频（全能参考）";
         const taskMessage = [
           `你是「无限画布」生成任务执行者。只做这一件事：用 Muse 自身媒体生成能力完成${modeLabel}并回填。不要读无关文件，不要给用户发消息，不接第三方服务。`,
-          `jobId=${jobId} boardId=${node.boardId} nodeId=${args.nodeId} slug=wu-xian-hua-bu`,
+          `jobId=${jobId} boardId=${node.boardId} nodeId=${args.nodeId} slug=wu-xian-hua-bu${args.taskId ? ` taskId=${args.taskId}（Discord 任务卡号）` : ""}`,
           `提示词：${prompt || "（无文字提示词，按参考图自然延展）"}`,
           `参数：比例 ${params.ratio}${kind === "video" ? `，时长约 ${params.duration} 秒，分辨率 ${params.resolution}` : ""}`,
           refs.length ? `参考文件：\n${refLines}` : `参考文件：无`,
           `步骤（按顺序，不要重试生成）：`,
-          `1. 先调 action=reportJobStage，args={"jobId":"${jobId}","stage":"generating"} 标记开始（一次调用，不要等回复内容），随即生成。`,
+          `1. 先调 action=reportJobStage，args={"jobId":"${jobId}","stage":"generating"} 标记开始（一次调用，不要等回复内容）${args.taskId ? `，并执行 python3 ~/workspace/discord-agent-repo/scripts/task.py progress ${args.taskId} 已提交生成 同步云端（失败不阻塞生成）` : ""}，随即生成。`,
           kind === "video"
             ? `2. 立刻调 media.generate_video：提示词/比例/时长写进 task，参考图路径放进 files（首帧作第一帧，尾帧说明为结尾画面，全能参考说明为人物/场景参考）。`
             : `2. 立刻调 media.image_gen：参考图放进 images，提示词写清改什么、保留什么，比例 ${params.ratio}。`,
-          `3. 拿到结果文件后直接回填，不要压缩（仅当文件 >8MB 时才用 ffmpeg 压到 8MB 内，保持比例时长，并以压缩后文件为结果）：action=completeGeneration，args={"jobId":"${jobId}","mediaBase64":{"$file":"<结果文件绝对路径>"},"contentType":"${kind === "video" ? "video/mp4" : "image/jpeg"}","resultPath":"<同一结果文件绝对路径>"}（contentType 按实际文件改）。resultPath 会记在 job 上，之后发 Discord 直接用这个路径，不要再 exportNodeMedia 取 base64（那只是兜底）。`,
-          `4. 生成失败（额度/拦截/超时）立刻调 action=failGeneration，args={"jobId":"${jobId}","error":"<具体原因>"}，不重试、不占位、不拿旧文件冒充。`,
+          `3. 拿到结果文件后直接回填，不要压缩（仅当文件 >8MB 时才用 ffmpeg 压到 8MB 内，保持比例时长，并以压缩后文件为结果）：action=completeGeneration，args={"jobId":"${jobId}","mediaBase64":{"$file":"<结果文件绝对路径>"},"contentType":"${kind === "video" ? "video/mp4" : "image/jpeg"}","resultPath":"<同一结果文件绝对路径>"}（contentType 按实际文件改）。resultPath 会记在 job 上，之后发 Discord 直接用这个路径，不要再 exportNodeMedia 取 base64（那只是兜底）。${args.taskId ? `回填成功后执行 python3 ~/workspace/discord-agent-repo/scripts/task.py progress ${args.taskId} 生成完成 同步云端。` : ""}`,
+          `4. 生成失败（额度/拦截/超时）立刻调 action=failGeneration，args={"jobId":"${jobId}","error":"<具体原因>"}${args.taskId ? `，随后执行 python3 ~/workspace/discord-agent-repo/scripts/task.py return ${args.taskId} <原因码> <说明> 同步云端` : ""}，不重试、不占位、不拿旧文件冒充。`,
         ].join("\n");
 
         const sent = await ctx.agent.spawnTask(taskMessage, {
@@ -643,7 +758,7 @@ export const Actions = {
           .set({ taskId: sent.taskId, dispatchedAt: new Date(), progressAt: new Date(), updatedAt: new Date() })
           .where(eq(schema.jobs.id, jobId));
         ctx.invalidateQueries();
-        return { mode: "task" as const, jobId };
+        return { mode: "task" as const, jobId, deduped: false };
       } catch (e) {
         // 全程兜底：只要已经把节点置为 generating，任何失败都必须把节点
         // （和已建的 job）标 failed 并记录原因，绝不卡在 generating。
@@ -722,18 +837,28 @@ export const Actions = {
 
   getJobStatus: defineAction({
     description:
-      "查生成任务阶段与结果路径：传 jobId 查该任务，只传 nodeId 查该节点最近一次任务；done 时 resultPath 可直接拿去发 Discord，不必 export。",
+      "查生成任务阶段与结果路径：传 jobId 查该任务，传 taskId 按 Discord 任务卡号查，只传 nodeId 查该节点最近一次任务；done 时 resultPath 可直接拿去发 Discord，不必 export。",
     request: z.object({
       jobId: z.string().min(1).max(64).optional(),
+      taskId: z.string().regex(/^[A-Za-z0-9_-]{1,64}$/).optional(),
       nodeId: z.string().min(1).max(64).optional(),
     }),
     response: z.object({ job: jobOut }),
     async handler(ctx, args) {
-      if (!args.jobId && !args.nodeId) throw new Error("请提供 jobId 或 nodeId。");
+      if (!args.jobId && !args.taskId && !args.nodeId) {
+        throw new Error("请提供 jobId、taskId 或 nodeId。");
+      }
       const db = ctx.db<typeof schema>();
       let job: JobRow | undefined;
       if (args.jobId) {
         [job] = await db.select().from(schema.jobs).where(eq(schema.jobs.id, args.jobId));
+      } else if (args.taskId) {
+        [job] = await db
+          .select()
+          .from(schema.jobs)
+          .where(eq(schema.jobs.cardTaskId, args.taskId))
+          .orderBy(desc(schema.jobs.createdAt))
+          .limit(1);
       } else {
         [job] = await db
           .select()
@@ -765,6 +890,8 @@ export const Actions = {
       resultPath: z.string().nullable(),
       generatedAt: z.string().nullable(),
       backfilledAt: z.string().nullable(),
+      // false = 旧 job 迟到回填：只记 job 与历史，不覆盖节点新结果
+      appliedToNode: z.boolean(),
     }),
     privileged: [contracts.removeGenInputs],
     async handler(ctx, args) {
@@ -790,6 +917,7 @@ export const Actions = {
           resultPath: job.resultPath,
           generatedAt: job.generatedAt?.toISOString() ?? null,
           backfilledAt: job.backfilledAt?.toISOString() ?? null,
+          appliedToNode: await isLatestJobForNode(ctx, job),
         };
       }
       const node = await nodeRow(ctx, job.nodeId);
@@ -798,16 +926,21 @@ export const Actions = {
       if (bytes.length === 0) throw new Error("回填的媒体文件为空。");
       await ctx.blobs.put(key, bytes, { contentType: args.contentType });
       const now = new Date();
-      await db
-        .update(schema.nodes)
-        .set({
-          mediaBlobKey: key,
-          mediaContentType: args.contentType,
-          status: "done",
-          error: null,
-          updatedAt: now,
-        })
-        .where(eq(schema.nodes.id, job.nodeId));
+      // 旧 job 迟到回填不覆盖节点新结果：只有节点最新 job 才动节点，
+      // 旧的只记 job 状态与生成历史。
+      const appliedToNode = await isLatestJobForNode(ctx, job);
+      if (appliedToNode) {
+        await db
+          .update(schema.nodes)
+          .set({
+            mediaBlobKey: key,
+            mediaContentType: args.contentType,
+            status: "done",
+            error: null,
+            updatedAt: now,
+          })
+          .where(eq(schema.nodes.id, job.nodeId));
+      }
       const generatedAt = job.generatedAt ?? now;
       await db
         .update(schema.jobs)
@@ -822,16 +955,23 @@ export const Actions = {
           updatedAt: now,
         })
         .where(eq(schema.jobs.id, args.jobId));
-      await db.insert(schema.generations).values({
-        id: crypto.randomUUID(),
-        boardId: job.boardId,
-        nodeId: job.nodeId,
-        blobKey: key,
-        contentType: args.contentType,
-        prompt: node.prompt,
-        params: node.params,
-        createdAt: now,
-      });
+      const [existingGen] = await db
+        .select({ id: schema.generations.id })
+        .from(schema.generations)
+        .where(eq(schema.generations.blobKey, key))
+        .limit(1);
+      if (!existingGen) {
+        await db.insert(schema.generations).values({
+          id: crypto.randomUUID(),
+          boardId: job.boardId,
+          nodeId: job.nodeId,
+          blobKey: key,
+          contentType: args.contentType,
+          prompt: node.prompt,
+          params: node.params,
+          createdAt: now,
+        });
+      }
       await ctx
         .executePrivileged(contracts.removeGenInputs, { jobId: args.jobId })
         .catch(() => undefined);
@@ -845,6 +985,7 @@ export const Actions = {
         resultPath: args.resultPath ?? job.resultPath,
         generatedAt: generatedAt.toISOString(),
         backfilledAt: now.toISOString(),
+        appliedToNode,
       };
     },
   }),
@@ -852,27 +993,31 @@ export const Actions = {
   failGeneration: defineAction({
     description: "Muse 生成任务失败时的回填入口：把失败原因写到节点上。",
     request: z.object({ jobId: z.string(), error: z.string().max(600) }),
-    response: z.object({ ok: z.boolean() }),
+    response: z.object({ ok: z.boolean(), appliedToNode: z.boolean() }),
     privileged: [contracts.removeGenInputs],
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       const [job] = await db.select().from(schema.jobs).where(eq(schema.jobs.id, args.jobId));
       if (!job) throw new Error("任务不存在。");
-      if (job.status === "done") return { ok: true };
+      if (job.status === "done") return { ok: true, appliedToNode: false };
       const now = new Date();
       await db
         .update(schema.jobs)
         .set({ status: "failed", stage: "failed", stuckSuspectedAt: null, error: args.error, updatedAt: now })
         .where(eq(schema.jobs.id, args.jobId));
-      await db
-        .update(schema.nodes)
-        .set({ status: "failed", error: args.error, updatedAt: now })
-        .where(eq(schema.nodes.id, job.nodeId));
+      // 旧 job 迟到失败不打掉节点上正在生成/已完成的新结果
+      const appliedToNode = await isLatestJobForNode(ctx, job);
+      if (appliedToNode) {
+        await db
+          .update(schema.nodes)
+          .set({ status: "failed", error: args.error, updatedAt: now })
+          .where(eq(schema.nodes.id, job.nodeId));
+      }
       await ctx
         .executePrivileged(contracts.removeGenInputs, { jobId: args.jobId })
         .catch(() => undefined);
       ctx.invalidateQueries();
-      return { ok: true };
+      return { ok: true, appliedToNode };
     },
   }),
 
@@ -944,6 +1089,8 @@ export const Actions = {
             .set({
               stage: job.stage === "dispatched" ? "generating" : job.stage,
               startedAt: new Date(nowMs),
+              // 排队很久才开始跑：补记开始时同步续进展，避免按派发时间误标疑似卡住
+              progressAt: new Date(nowMs),
               updatedAt: new Date(nowMs),
             })
             .where(eq(schema.jobs.id, job.id));
@@ -1140,7 +1287,13 @@ export const Actions = {
         contentType,
         byteLength,
         dataBase64,
-        resultPath: latestJob?.resultPath ?? null,
+        // resultPath 只在最新 job 与当前节点媒体对应时返回（恢复过历史版本
+        // 时路径与当前媒体对不上，返回 null 免误导；导出字节本身不受影响）
+        resultPath:
+          latestJob?.status === "done" &&
+          node.mediaBlobKey?.startsWith(`generations/${latestJob.id}.`)
+            ? latestJob.resultPath
+            : null,
         updatedAt: node.updatedAt.toISOString(),
       };
     },
